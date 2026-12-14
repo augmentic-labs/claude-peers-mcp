@@ -13,6 +13,7 @@
  *   { "claude-peers": { "command": "bun", "args": ["./server.ts"] } }
  */
 
+import { injectIntoCodex, codexPeerText } from "./shared/codex-inject.ts";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
@@ -430,7 +431,6 @@ async function pollAndPushMessages() {
 
     for (const msg of result.messages) {
       if (pushedIds.has(msg.id)) continue; // already surfaced this lifetime
-      pushedIds.add(msg.id);
       // Look up the sender's info for context
       let fromSummary = "";
       let fromCwd = "";
@@ -448,6 +448,22 @@ async function pollAndPushMessages() {
       } catch {
         // Non-critical, proceed without sender info
       }
+
+      // Codex (no channels): start/steer a turn on the live thread through the
+      // launcher's app-server socket. Until a thread is open, retry on the next poll.
+      const codexSock = process.env.AUG_CODEX_SOCK;
+      if (codexSock) {
+        try {
+          const how = await injectIntoCodex(codexSock, codexPeerText(msg, fromSummary, fromCwd));
+          if (how === "no-thread") continue;
+          pushedIds.add(msg.id);
+          log(`Pushed message from ${msg.from_id} into codex (${how}): ${msg.text.slice(0, 80)}`);
+        } catch (e) {
+          log(`Codex push failed (will retry): ${e instanceof Error ? e.message : String(e)}`);
+        }
+        continue;
+      }
+      pushedIds.add(msg.id);
 
       // Push as channel notification — this is what makes it immediate
       await mcp.notification({
