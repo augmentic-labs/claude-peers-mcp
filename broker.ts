@@ -362,7 +362,9 @@ try {
 
 if (NET) {
   const net = NET;
-  const server = Bun.serve({
+  let server: ReturnType<typeof Bun.serve> | null = null;
+  try {
+  server = Bun.serve({
     port: net.port,
     hostname: net.bind,
     async fetch(req, srv) {
@@ -390,6 +392,11 @@ if (NET) {
     },
   });
   console.error(`[claude-peers broker] network listener on ${net.bind}:${server.port} as ${net.self} (hosts: ${Object.keys(net.hosts).join(", ")})`);
+  } catch (e) {
+    // e.g. the port is held by another broker: stay a local-only broker rather than die.
+    NET = null;
+    console.error(`[claude-peers broker] network disabled: cannot listen on ${net.bind}:${net.port}: ${e instanceof Error ? e.message : String(e)}`);
+  }
 }
 
 // --- HTTP Server ---

@@ -16,7 +16,7 @@ old.run(`CREATE TABLE peers (id TEXT PRIMARY KEY, pid INTEGER NOT NULL, cwd TEXT
 old.close();
 
 const broker = Bun.spawn(["bun", join(import.meta.dir, "broker.ts")], {
-  env: { ...process.env, CLAUDE_PEERS_PORT: String(PORT), CLAUDE_PEERS_DB: DB },
+  env: { ...process.env, CLAUDE_PEERS_PORT: String(PORT), CLAUDE_PEERS_DB: DB, CLAUDE_PEERS_NET_CONFIG: join(dir, "no-network.json") },
   stdio: ["ignore", "ignore", "ignore"],
 });
 afterAll(() => { broker.kill(); rmSync(dir, { recursive: true, force: true }); });
