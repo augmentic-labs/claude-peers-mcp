@@ -543,7 +543,7 @@ async function pollAndPushMessages() {
       // as user input. Falls back to the channel below if the socket refuses.
       const ccSock = process.env.CLAUDE_CODE_MESSAGING_SOCKET;
       const ccTok = process.env.CLAUDE_CODE_MESSAGING_TOKEN;
-      if (ccSock && ccTok && process.env.CLAUDE_PEERS_PUSH !== "channel") {
+      if (ccSock && ccTok && process.env.AUG_PUSH !== "0" && process.env.CLAUDE_PEERS_PUSH !== "channel") {
         try {
           const body = claudePeerBody(msg, fromSummary, fromCwd, fromHost, fromSeat);
           await injectIntoClaude(ccSock, ccTok, claudeWrapper(msg, body, fromHost, fromSeat));
