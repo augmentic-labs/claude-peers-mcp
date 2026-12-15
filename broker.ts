@@ -74,19 +74,38 @@ if (!(db.query("PRAGMA table_info(messages)").all() as { name: string }[]).some(
   db.run("ALTER TABLE messages ADD COLUMN from_meta TEXT");
 }
 
+// `session` = the Claude Code session id (CLAUDE_CODE_SESSION_ID). A session whose MCP server
+// restarts (/mcp reconnect, a handoff to a background process) re-registers under the SAME
+// peer id, keeping its network membership and unread messages.
+if (!(db.query("PRAGMA table_info(peers)").all() as { name: string }[]).some((c) => c.name === "session")) {
+  db.run("ALTER TABLE peers ADD COLUMN session TEXT");
+}
+
+// How long a session-keyed peer whose process died is kept (hidden) for its session to return.
+const REJOIN_GRACE_MS = 10 * 60_000;
+
+const pidAlive = (pid: number) => {
+  try {
+    process.kill(pid, 0); // signal 0 checks, never kills
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+// true = live. A dead peer is hidden while its session may still come back, else removed
+// with its unread messages.
+function reap(p: { id: string; pid: number; session?: string | null; last_seen: string }): boolean {
+  if (pidAlive(p.pid)) return true;
+  if (p.session && Date.now() - Date.parse(p.last_seen) < REJOIN_GRACE_MS) return false;
+  db.run("DELETE FROM peers WHERE id = ?", [p.id]);
+  db.run("DELETE FROM messages WHERE to_id = ? AND delivered = 0", [p.id]);
+  return false;
+}
+
 // Clean up stale peers (PIDs that no longer exist) on startup
 function cleanStalePeers() {
-  const peers = db.query("SELECT id, pid FROM peers").all() as { id: string; pid: number }[];
-  for (const peer of peers) {
-    try {
-      // Check if process is still alive (signal 0 doesn't kill, just checks)
-      process.kill(peer.pid, 0);
-    } catch {
-      // Process doesn't exist, remove it
-      db.run("DELETE FROM peers WHERE id = ?", [peer.id]);
-      db.run("DELETE FROM messages WHERE to_id = ? AND delivered = 0", [peer.id]);
-    }
-  }
+  for (const peer of db.query("SELECT id, pid, session, last_seen FROM peers").all() as Peer[]) reap(peer);
 }
 
 cleanStalePeers();
@@ -175,8 +194,23 @@ function generateId(): string {
 // --- Request handlers ---
 
 function handleRegister(body: RegisterRequest): RegisterResponse {
-  const id = generateId();
   const now = new Date().toISOString();
+
+  // Same Claude session coming back (new MCP server process): keep its id, membership, inbox.
+  if (body.session) {
+    const prev = db.query("SELECT id FROM peers WHERE session = ?").get(body.session) as { id: string } | null;
+    if (prev) {
+      db.run("DELETE FROM peers WHERE pid = ? AND id != ?", [body.pid, prev.id]);
+      db.run(
+        `UPDATE peers SET pid = ?, cwd = ?, git_root = ?, tty = ?, seat = ?, last_seen = ?,
+           summary = CASE WHEN ? != '' THEN ? ELSE summary END WHERE id = ?`,
+        [body.pid, body.cwd, body.git_root, body.tty, body.seat ?? null, now, body.summary, body.summary, prev.id],
+      );
+      return { id: prev.id };
+    }
+  }
+
+  const id = generateId();
 
   // Remove any existing registration for this PID (re-registration)
   const existing = db.query("SELECT id FROM peers WHERE pid = ?").get(body.pid) as { id: string } | null;
@@ -185,6 +219,7 @@ function handleRegister(body: RegisterRequest): RegisterResponse {
   }
 
   insertPeer.run(id, body.pid, body.cwd, body.git_root, body.tty, body.summary, body.seat ?? null, now, now);
+  if (body.session) db.run("UPDATE peers SET session = ? WHERE id = ?", [body.session, id]);
   return { id };
 }
 
@@ -196,15 +231,7 @@ function handleSetSummary(body: SetSummaryRequest): void {
   updateSummary.run(body.summary, body.id);
 }
 
-const alive = (p: Peer) => {
-  try {
-    process.kill(p.pid, 0);
-    return true;
-  } catch {
-    deletePeer.run(p.id);
-    return false;
-  }
-};
+const alive = (p: Peer) => reap(p);
 
 const isNetworked = (id: string | undefined | null) =>
   !!id && !!(db.query("SELECT 1 FROM peers WHERE id = ? AND networked = 1").get(id));
@@ -269,16 +296,7 @@ function handleListPeers(body: ListPeersRequest): Peer[] {
   }
 
   // Verify each peer's process is still alive
-  return peers.filter((p) => {
-    try {
-      process.kill(p.pid, 0);
-      return true;
-    } catch {
-      // Clean up dead peer
-      deletePeer.run(p.id);
-      return false;
-    }
-  });
+  return peers.filter(alive);
 }
 
 async function handleSendMessage(body: SendMessageRequest): Promise<{ ok: boolean; error?: string }> {
@@ -340,7 +358,9 @@ function handleAckMessages(body: { id: string; message_ids: number[] }): { ok: b
 }
 
 function handleUnregister(body: { id: string }): void {
-  deletePeer.run(body.id);
+  // A session-keyed peer stays (hidden once its process is gone) so the same session can
+  // re-register into it; reap() removes it after REJOIN_GRACE_MS.
+  db.run("DELETE FROM peers WHERE id = ? AND session IS NULL", [body.id]);
 }
 
 function handleSetNetwork(body: { id: string; on: boolean }): { ok: boolean; networked?: boolean; host?: string; error?: string } {

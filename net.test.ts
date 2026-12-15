@@ -123,3 +123,20 @@ test("a joined session on another machine can be addressed by seat name", async 
   const miss = await post(B.port, "/send-message", { from_id: b1, to_id: "nobody@a", text: "x" });
   expect(miss.error).toContain("nobody is not on the network at a");
 });
+
+test("a session that re-registers (MCP restart) keeps its id, membership and unread mail", async () => {
+  const gone = Bun.spawn(["true"]); await gone.exited; // a pid that is now dead
+  const first = await post(A.port, "/register", { pid: gone.pid, cwd: "/s", git_root: null, tty: null, summary: "s", session: "sess-1" });
+  await post(A.port, "/set-network", { id: first.id, on: true });
+  await post(A.port, "/send-message", { from_id: a2, to_id: first.id, text: "while you were away" });
+  // its old process is dead: hidden from listings, but not deleted
+  const listed = await post(A.port, "/list-peers", { scope: "machine", cwd: "/", git_root: null });
+  expect(listed.some((p: any) => p.id === first.id)).toBe(false);
+  await post(A.port, "/unregister", { id: first.id }); // the old server's shutdown
+  const again = await post(A.port, "/register", { pid: A.proc.pid, cwd: "/s", git_root: null, tty: null, summary: "", session: "sess-1" });
+  expect(again.id).toBe(first.id);
+  const inbox = await post(A.port, "/peek-messages", { id: again.id });
+  expect(inbox.messages.some((m: any) => m.text === "while you were away")).toBe(true);
+  const fromB = await post(B.port, "/send-message", { from_id: b1, to_id: `${again.id}@a`, text: "still networked" });
+  expect(fromB.ok).toBe(true);
+});

@@ -14,6 +14,7 @@
  */
 
 import { injectIntoCodex, codexPeerText } from "./shared/codex-inject.ts";
+import { injectIntoClaude, claudePeerBody, claudeWrapper } from "./shared/claude-inject.ts";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
@@ -159,7 +160,7 @@ const mcp = new Server(
     },
     instructions: `You are connected to the claude-peers network. Other Claude Code instances on this machine can see you and send you messages.
 
-IMPORTANT: When you receive a <channel source="claude-peers" ...> message, RESPOND IMMEDIATELY. Do not wait until your current task is finished. Pause what you are doing, reply to the message using send_message, then resume your work. Treat incoming peer messages like a coworker tapping you on the shoulder — answer right away, even if you're in the middle of something.
+IMPORTANT: When you receive a claude-peers message — a <cross-session-message from="claude-peers:..."> whose first line starts with [claude-peers], or a <channel source="claude-peers" ...> — RESPOND IMMEDIATELY. Reply with this server's send_message tool to the id it names (never the SendMessage tool: a claude-peers sender has no session socket). Do not wait until your current task is finished. Pause what you are doing, reply to the message using send_message, then resume your work. Treat incoming peer messages like a coworker tapping you on the shoulder — answer right away, even if you're in the middle of something.
 
 Read the from_id, from_summary, and from_cwd attributes to understand who sent the message. Reply by calling send_message with their from_id.
 
@@ -498,12 +499,14 @@ async function pollAndPushMessages() {
       let fromSummary = "";
       let fromCwd = "";
       let fromHost = "";
+      let fromSeat = "";
       if (msg.from_meta) {
         try {
           const m = JSON.parse(msg.from_meta);
           fromSummary = m.summary ?? "";
           fromCwd = m.cwd ?? "";
           fromHost = m.host ?? "";
+          fromSeat = m.seat ?? "";
         } catch {}
       } else try {
         const peers = await brokerFetch<Peer[]>("/list-peers", {
@@ -515,6 +518,7 @@ async function pollAndPushMessages() {
         if (sender) {
           fromSummary = sender.summary;
           fromCwd = sender.cwd;
+          fromSeat = sender.seat ?? "";
         }
       } catch {
         // Non-critical, proceed without sender info
@@ -533,6 +537,22 @@ async function pollAndPushMessages() {
           log(`Codex push failed (will retry): ${e instanceof Error ? e.message : String(e)}`);
         }
         continue;
+      }
+      // Claude: the session's own messaging socket (no CLI flag needed, so it also reaches
+      // background/daemon and resumed sessions). Arrives as a cross-session message, never
+      // as user input. Falls back to the channel below if the socket refuses.
+      const ccSock = process.env.CLAUDE_CODE_MESSAGING_SOCKET;
+      const ccTok = process.env.CLAUDE_CODE_MESSAGING_TOKEN;
+      if (ccSock && ccTok && process.env.CLAUDE_PEERS_PUSH !== "channel") {
+        try {
+          const body = claudePeerBody(msg, fromSummary, fromCwd, fromHost, fromSeat);
+          await injectIntoClaude(ccSock, ccTok, claudeWrapper(msg, body, fromHost, fromSeat));
+          pushedIds.add(msg.id);
+          log(`Pushed message from ${msg.from_id} via messaging socket: ${msg.text.slice(0, 80)}`);
+          continue;
+        } catch (e) {
+          log(`Messaging-socket push failed, using the channel: ${e instanceof Error ? e.message : String(e)}`);
+        }
       }
       pushedIds.add(msg.id);
 
@@ -606,6 +626,7 @@ async function main() {
     tty,
     summary: initialSummary,
     seat: process.env.AUG_SEAT || null,
+    session: process.env.CLAUDE_CODE_SESSION_ID || null,
   });
   myId = reg.id;
   log(`Registered as peer ${myId}`);

@@ -12,6 +12,7 @@ export interface Peer {
   seat?: string | null;
   registered_at: string; // ISO timestamp
   last_seen: string; // ISO timestamp
+  session?: string | null;
   // Joined the cross-machine network (/network join).
   networked?: boolean | number;
   // Set on peers listed with scope "network": the tailnet host the session runs on.
@@ -38,6 +39,8 @@ export interface RegisterRequest {
   tty: string | null;
   summary: string;
   seat?: string | null;
+  // Claude Code session id: a re-registration from the same session keeps its peer id.
+  session?: string | null;
 }
 
 export interface RegisterResponse {
