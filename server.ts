@@ -397,11 +397,13 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         return { content: [{ type: "text" as const, text: "Not registered with broker yet" }], isError: true };
       }
       try {
+        let host = "";
         if (action === "join" || action === "leave") {
           const r = await brokerFetch<{ ok: boolean; networked?: boolean; host?: string; error?: string }>(
             "/set-network", { id: myId, on: action === "join" },
           );
           if (!r.ok) return { content: [{ type: "text" as const, text: `Network ${action} failed: ${r.error}` }], isError: true };
+          host = r.host ?? "";
           if (action === "leave") {
             return { content: [{ type: "text" as const, text: `Left the network. Sessions on other machines can no longer reach this one (id ${myId}@${r.host}).` }] };
           }
@@ -416,7 +418,8 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         }
         const lines = peers.map((p) =>
           `${p.id}${p.seat ? `  seat:${p.seat}` : ""}  ${p.cwd}${p.summary ? `\n    ${p.summary}` : ""}`);
-        const head = action === "join" ? `Joined the network as ${myId}. ` : `On the network as ${myId}. `;
+        const me = host ? `${myId}@${host}` : myId;
+        const head = action === "join" ? `Joined the network as ${me} (give this id to the other side). ` : `On the network as ${me}. `;
         return {
           content: [{
             type: "text" as const,
