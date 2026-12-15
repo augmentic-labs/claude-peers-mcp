@@ -380,9 +380,16 @@ if (NET) {
             return Response.json({ ok: false, error: "bad request" }, { status: 400 });
           }
           if (b.text.length > 64_000) return Response.json({ ok: false, error: "message too large" }, { status: 413 });
-          if (!isNetworked(b.to_id)) return Response.json({ ok: false, error: `peer ${b.to_id} is not on the network at ${net.self}` });
+          let to = b.to_id;
+          if (!isNetworked(to)) {
+            // Not a joined session id: try it as a seat name (gamedev-pm@mohit-ws).
+            const bySeat = (db.query("SELECT * FROM peers WHERE networked = 1 AND seat = ?").all(to) as Peer[]).filter(alive);
+            if (bySeat.length > 1) return Response.json({ ok: false, error: `${bySeat.length} joined sessions at ${net.self} have seat ${to}; use an id: ${bySeat.map((p) => p.id).join(", ")}` });
+            if (bySeat.length === 0) return Response.json({ ok: false, error: `${to} is not on the network at ${net.self} (no joined session with that id or seat)` });
+            to = bySeat[0].id;
+          }
           const meta = { ...(b.from_meta ?? {}), host: caller };
-          insertRemoteMessage.run(`${b.from_id}@${caller}`, b.to_id, b.text, new Date().toISOString(), JSON.stringify(meta));
+          insertRemoteMessage.run(`${b.from_id}@${caller}`, to, b.text, new Date().toISOString(), JSON.stringify(meta));
           return Response.json({ ok: true });
         }
         return Response.json({ error: "not found" }, { status: 404 });

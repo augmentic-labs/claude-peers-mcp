@@ -114,3 +114,12 @@ test("admit: key AND an allowlisted host are both required", () => {
   expect(admit(cfg, "10.0.0.9", KEY)).toBeNull(); // on the tailnet, not a configured host
   expect(admit(cfg, undefined, KEY)).toBeNull();
 });
+
+test("a joined session on another machine can be addressed by seat name", async () => {
+  await post(A.port, "/set-network", { id: a1, on: true }); // a1 has seat "cto"
+  expect((await post(B.port, "/send-message", { from_id: b1, to_id: "cto@a", text: "by seat" })).ok).toBe(true);
+  const got = await post(A.port, "/peek-messages", { id: a1 });
+  expect(got.messages.some((m: any) => m.text === "by seat")).toBe(true);
+  const miss = await post(B.port, "/send-message", { from_id: b1, to_id: "nobody@a", text: "x" });
+  expect(miss.error).toContain("nobody is not on the network at a");
+});
