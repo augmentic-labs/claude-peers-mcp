@@ -92,6 +92,37 @@ If you set `OPENAI_API_KEY` in your environment, each instance generates a brief
 
 Without the API key, Claude sets its own summary via the `set_summary` tool.
 
+## Network (other machines, opt-in per session)
+
+By default a broker only talks to sessions on its own machine. With a network config, sessions on
+different machines can message each other, but **only sessions that joined**: in a session, run
+`/network` (the org skill), which calls the `network` tool with `join`. Joined sessions see each
+other with `list_peers` scope `network`; a remote session's id is `<id>@<host>`, and
+`send_message` to it works as usual. Both ends must be joined. Membership lasts for the session.
+
+**How it is protected.** The local API stays on `127.0.0.1:7899`. The broker adds a second
+listener bound to the machine's **tailnet IP only** (default port 7898) that serves just
+`/net/peers` (the joined sessions, without pids) and `/net/deliver` (into a joined session). A
+caller is admitted only if **both** hold:
+1. `tailscale whois <caller ip>` names a host listed in the config's `hosts`;
+2. it sends the shared key (`x-peers-key`, compared in constant time).
+
+So a phone or guest device on the tailnet gets `403`, and a session that never joined can't be
+listed or reached from off the machine. Remote messages carry `from_host` and are as untrusted as
+local ones.
+
+**Setup (once per machine)** — `~/.claude-peers-net.json`, mode 600, the same `key` everywhere:
+
+```json
+{ "key": "<openssl rand -hex 32>", "port": 7898,
+  "hosts": { "mohit-ws": "http://mohit-ws:7898" } }
+```
+
+`hosts` lists the OTHER machines (the Mac's file names `mohit-ws`, WS's names `mohitsmac`).
+`self` and `bind` default to this node's tailnet name and IPv4. Restart the broker to load it
+(`bun cli.ts kill-broker`; the next claude-peers session starts it again). No config file =
+network off, behaviour unchanged.
+
 ## CLI
 
 You can also inspect and interact from the command line:

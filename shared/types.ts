@@ -12,6 +12,10 @@ export interface Peer {
   seat?: string | null;
   registered_at: string; // ISO timestamp
   last_seen: string; // ISO timestamp
+  // Joined the cross-machine network (/network join).
+  networked?: boolean | number;
+  // Set on peers listed with scope "network": the tailnet host the session runs on.
+  host?: string;
 }
 
 export interface Message {
@@ -21,6 +25,8 @@ export interface Message {
   text: string;
   sent_at: string; // ISO timestamp
   delivered: boolean;
+  // JSON {summary, cwd, seat, host} — set when the sender is on another machine.
+  from_meta?: string | null;
 }
 
 // --- Broker API types ---
@@ -48,7 +54,7 @@ export interface SetSummaryRequest {
 }
 
 export interface ListPeersRequest {
-  scope: "machine" | "directory" | "repo";
+  scope: "machine" | "directory" | "repo" | "network";
   // The requesting peer's context (used for filtering)
   cwd: string;
   git_root: string | null;

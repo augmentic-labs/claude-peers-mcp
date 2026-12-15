@@ -22,6 +22,7 @@ import type {
   Peer,
   Message,
 } from "./shared/types.ts";
+import { loadNetConfig, admit, netPost, type NetConfig } from "./shared/net.ts";
 
 const PORT = parseInt(process.env.CLAUDE_PEERS_PORT ?? "7899", 10);
 const DB_PATH = process.env.CLAUDE_PEERS_DB ?? `${process.env.HOME}/.claude-peers.db`;
@@ -62,6 +63,15 @@ db.run(`
 // so a router can address "the live cto session" without guessing from cwd.
 if (!(db.query("PRAGMA table_info(peers)").all() as { name: string }[]).some((c) => c.name === "seat")) {
   db.run("ALTER TABLE peers ADD COLUMN seat TEXT");
+}
+
+// Network membership: 1 = this session joined the cross-machine network (/network).
+if (!(db.query("PRAGMA table_info(peers)").all() as { name: string }[]).some((c) => c.name === "networked")) {
+  db.run("ALTER TABLE peers ADD COLUMN networked INTEGER NOT NULL DEFAULT 0");
+}
+// Sender context for messages that arrive from another machine (the sender is not in `peers`).
+if (!(db.query("PRAGMA table_info(messages)").all() as { name: string }[]).some((c) => c.name === "from_meta")) {
+  db.run("ALTER TABLE messages ADD COLUMN from_meta TEXT");
 }
 
 // Clean up stale peers (PIDs that no longer exist) on startup
@@ -120,6 +130,19 @@ const insertMessage = db.prepare(`
   VALUES (?, ?, ?, ?, 0)
 `);
 
+const insertRemoteMessage = db.prepare(`
+  INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_meta)
+  VALUES (?, ?, ?, ?, 0, ?)
+`);
+
+const setNetworked = db.prepare(`
+  UPDATE peers SET networked = ? WHERE id = ?
+`);
+
+const selectNetworked = db.prepare(`
+  SELECT * FROM peers WHERE networked = 1
+`);
+
 const selectUndelivered = db.prepare(`
   SELECT * FROM messages WHERE to_id = ? AND delivered = 0 ORDER BY sent_at ASC
 `);
@@ -173,6 +196,51 @@ function handleSetSummary(body: SetSummaryRequest): void {
   updateSummary.run(body.summary, body.id);
 }
 
+const alive = (p: Peer) => {
+  try {
+    process.kill(p.pid, 0);
+    return true;
+  } catch {
+    deletePeer.run(p.id);
+    return false;
+  }
+};
+
+const isNetworked = (id: string | undefined | null) =>
+  !!id && !!(db.query("SELECT 1 FROM peers WHERE id = ? AND networked = 1").get(id));
+
+// The networked sessions of THIS machine, as another machine sees them.
+function localNetworkPeers(): Peer[] {
+  return (selectNetworked.all() as Peer[]).filter(alive).map((p) => ({
+    id: p.id, pid: 0, cwd: p.cwd, git_root: p.git_root, tty: null, summary: p.summary,
+    seat: p.seat ?? null, registered_at: p.registered_at, last_seen: p.last_seen,
+    networked: true, host: NET!.self,
+  }));
+}
+
+// scope "network": every networked session on every host, ids of remote ones as `id@host`.
+// Only a networked requester may look.
+async function handleListNetwork(body: ListPeersRequest): Promise<Peer[] | { error: string }> {
+  if (!NET) return { error: "network is not configured on this machine (~/.claude-peers-net.json)" };
+  if (!isNetworked(body.exclude_id)) return { error: "this session is not on the network — run /network join first" };
+  const out: Peer[] = localNetworkPeers().filter((p) => p.id !== body.exclude_id);
+  await Promise.all(
+    Object.keys(NET.hosts).map(async (host) => {
+      try {
+        const r = await netPost<{ peers: Peer[] }>(NET!, host, "/net/peers", {});
+        for (const p of r.peers) out.push({ ...p, id: `${p.id}@${host}`, host });
+      } catch (e) {
+        out.push({
+          id: `(unreachable)@${host}`, pid: 0, cwd: "", git_root: null, tty: null,
+          summary: `host unreachable: ${e instanceof Error ? e.message : String(e)}`,
+          registered_at: "", last_seen: "", host,
+        });
+      }
+    }),
+  );
+  return out;
+}
+
 function handleListPeers(body: ListPeersRequest): Peer[] {
   let peers: Peer[];
 
@@ -213,7 +281,27 @@ function handleListPeers(body: ListPeersRequest): Peer[] {
   });
 }
 
-function handleSendMessage(body: SendMessageRequest): { ok: boolean; error?: string } {
+async function handleSendMessage(body: SendMessageRequest): Promise<{ ok: boolean; error?: string }> {
+  // `id@host` = a session on another machine: both ends must be on the network.
+  const at = body.to_id.lastIndexOf("@");
+  if (at > 0) {
+    if (!NET) return { ok: false, error: "network is not configured on this machine" };
+    if (!isNetworked(body.from_id)) return { ok: false, error: "this session is not on the network — run /network join first" };
+    const to = body.to_id.slice(0, at);
+    const host = body.to_id.slice(at + 1).toLowerCase();
+    const me = db.query("SELECT * FROM peers WHERE id = ?").get(body.from_id) as Peer;
+    try {
+      return await netPost<{ ok: boolean; error?: string }>(NET, host, "/net/deliver", {
+        from_id: body.from_id,
+        to_id: to,
+        text: body.text,
+        from_meta: { summary: me.summary, cwd: me.cwd, seat: me.seat ?? null },
+      });
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
   // Verify target exists
   const target = db.query("SELECT id FROM peers WHERE id = ?").get(body.to_id) as { id: string } | null;
   if (!target) {
@@ -255,6 +343,55 @@ function handleUnregister(body: { id: string }): void {
   deletePeer.run(body.id);
 }
 
+function handleSetNetwork(body: { id: string; on: boolean }): { ok: boolean; networked?: boolean; host?: string; error?: string } {
+  if (!NET) return { ok: false, error: "network is not configured on this machine (~/.claude-peers-net.json)" };
+  const peer = db.query("SELECT id FROM peers WHERE id = ?").get(body.id);
+  if (!peer) return { ok: false, error: `peer ${body.id} not registered` };
+  setNetworked.run(body.on ? 1 : 0, body.id);
+  return { ok: true, networked: !!body.on, host: NET.self };
+}
+
+// --- Network listener (tailnet IP only; see shared/net.ts) ---
+
+let NET: NetConfig | null = null;
+try {
+  NET = loadNetConfig();
+} catch (e) {
+  console.error(`[claude-peers broker] network disabled: ${e instanceof Error ? e.message : String(e)}`);
+}
+
+if (NET) {
+  const net = NET;
+  const server = Bun.serve({
+    port: net.port,
+    hostname: net.bind,
+    async fetch(req, srv) {
+      const caller = admit(net, srv.requestIP(req)?.address, req.headers.get("x-peers-key"));
+      if (!caller) return Response.json({ error: "forbidden" }, { status: 403 });
+      if (req.method !== "POST") return Response.json({ error: "not found" }, { status: 404 });
+      const path = new URL(req.url).pathname;
+      try {
+        if (path === "/net/peers") return Response.json({ peers: localNetworkPeers() });
+        if (path === "/net/deliver") {
+          const b = (await req.json()) as { from_id: string; to_id: string; text: string; from_meta?: object };
+          if (typeof b.text !== "string" || !b.text || typeof b.to_id !== "string" || typeof b.from_id !== "string") {
+            return Response.json({ ok: false, error: "bad request" }, { status: 400 });
+          }
+          if (b.text.length > 64_000) return Response.json({ ok: false, error: "message too large" }, { status: 413 });
+          if (!isNetworked(b.to_id)) return Response.json({ ok: false, error: `peer ${b.to_id} is not on the network at ${net.self}` });
+          const meta = { ...(b.from_meta ?? {}), host: caller };
+          insertRemoteMessage.run(`${b.from_id}@${caller}`, b.to_id, b.text, new Date().toISOString(), JSON.stringify(meta));
+          return Response.json({ ok: true });
+        }
+        return Response.json({ error: "not found" }, { status: 404 });
+      } catch (e) {
+        return Response.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+      }
+    },
+  });
+  console.error(`[claude-peers broker] network listener on ${net.bind}:${server.port} as ${net.self} (hosts: ${Object.keys(net.hosts).join(", ")})`);
+}
+
 // --- HTTP Server ---
 
 Bun.serve({
@@ -283,10 +420,18 @@ Bun.serve({
         case "/set-summary":
           handleSetSummary(body as SetSummaryRequest);
           return Response.json({ ok: true });
-        case "/list-peers":
-          return Response.json(handleListPeers(body as ListPeersRequest));
+        case "/list-peers": {
+          const b = body as ListPeersRequest;
+          if (b.scope === "network") {
+            const r = await handleListNetwork(b);
+            return Array.isArray(r) ? Response.json(r) : Response.json(r, { status: 400 });
+          }
+          return Response.json(handleListPeers(b));
+        }
         case "/send-message":
-          return Response.json(handleSendMessage(body as SendMessageRequest));
+          return Response.json(await handleSendMessage(body as SendMessageRequest));
+        case "/set-network":
+          return Response.json(handleSetNetwork(body as { id: string; on: boolean }));
         case "/poll-messages":
           return Response.json(handlePollMessages(body as PollMessagesRequest));
         case "/peek-messages":
