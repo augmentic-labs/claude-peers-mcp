@@ -206,6 +206,7 @@ function handleRegister(body: RegisterRequest): RegisterResponse {
            summary = CASE WHEN ? != '' THEN ? ELSE summary END WHERE id = ?`,
         [body.pid, body.cwd, body.git_root, body.tty, body.seat ?? null, now, body.summary, body.summary, prev.id],
       );
+      if (NET?.auto_join) setNetworked.run(1, prev.id);
       return { id: prev.id };
     }
   }
@@ -220,6 +221,8 @@ function handleRegister(body: RegisterRequest): RegisterResponse {
 
   insertPeer.run(id, body.pid, body.cwd, body.git_root, body.tty, body.summary, body.seat ?? null, now, now);
   if (body.session) db.run("UPDATE peers SET session = ? WHERE id = ?", [body.session, id]);
+  // "auto_join": true in ~/.claude-peers-net.json = every session joins at start, no /network needed
+  if (NET?.auto_join) setNetworked.run(1, id);
   return { id };
 }
 
@@ -376,6 +379,7 @@ function handleSetNetwork(body: { id: string; on: boolean }): { ok: boolean; net
 let NET: NetConfig | null = null;
 try {
   NET = loadNetConfig();
+  if (NET?.auto_join) db.run("UPDATE peers SET networked = 1");   // sessions already registered join too
 } catch (e) {
   console.error(`[claude-peers broker] network disabled: ${e instanceof Error ? e.message : String(e)}`);
 }

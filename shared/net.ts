@@ -30,6 +30,8 @@ export interface NetConfig {
   self: string;
   bind: string;
   static_ips: Record<string, string>;
+  /** Every session on this machine joins the network when it registers (user, 2026-12-23). */
+  auto_join: boolean;
 }
 
 const firstLabel = (dns: string) => dns.replace(/\.$/, "").split(".")[0].toLowerCase();
@@ -70,6 +72,7 @@ export function loadNetConfig(): NetConfig | null {
     self: self.toLowerCase(),
     bind,
     static_ips: raw.static_ips ?? {},
+    auto_join: raw.auto_join === true,
   };
 }
 
