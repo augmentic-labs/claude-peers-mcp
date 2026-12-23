@@ -619,8 +619,12 @@ async function main() {
   await Promise.race([summaryPromise, new Promise((r) => setTimeout(r, 3000))]);
 
   // 4. Register with broker
+  // In a private PID namespace (bubblewrap --unshare-pid, the org Linux sandbox) our pid means
+  // nothing to the broker outside it: send 0 so it judges liveness by heartbeat instead.
+  let pidNs = false;
+  try { pidNs = (await Bun.file("/proc/1/comm").text()).trim() === "bwrap"; } catch {}
   const reg = await brokerFetch<RegisterResponse>("/register", {
-    pid: process.pid,
+    pid: pidNs ? 0 : process.pid,
     cwd: myCwd,
     git_root: myGitRoot,
     tty,

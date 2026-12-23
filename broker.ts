@@ -95,8 +95,11 @@ const pidAlive = (pid: number) => {
 
 // true = live. A dead peer is hidden while its session may still come back, else removed
 // with its unread messages.
+const HEARTBEAT_LIVE_MS = 45_000;   // 3 missed heartbeats (servers beat every 15s)
 function reap(p: { id: string; pid: number; session?: string | null; last_seen: string }): boolean {
-  if (pidAlive(p.pid)) return true;
+  // pid 0 = a sandboxed session (own PID namespace, its pid is meaningless here): alive while it beats
+  if (p.pid === 0) { if (Date.now() - Date.parse(p.last_seen) < HEARTBEAT_LIVE_MS) return true; }
+  else if (pidAlive(p.pid)) return true;
   if (p.session && Date.now() - Date.parse(p.last_seen) < REJOIN_GRACE_MS) return false;
   db.run("DELETE FROM peers WHERE id = ?", [p.id]);
   db.run("DELETE FROM messages WHERE to_id = ? AND delivered = 0", [p.id]);
@@ -200,7 +203,7 @@ function handleRegister(body: RegisterRequest): RegisterResponse {
   if (body.session) {
     const prev = db.query("SELECT id FROM peers WHERE session = ?").get(body.session) as { id: string } | null;
     if (prev) {
-      db.run("DELETE FROM peers WHERE pid = ? AND id != ?", [body.pid, prev.id]);
+      if (body.pid) db.run("DELETE FROM peers WHERE pid = ? AND id != ?", [body.pid, prev.id]);   // pid 0 = sandboxed, shared by many
       db.run(
         `UPDATE peers SET pid = ?, cwd = ?, git_root = ?, tty = ?, seat = ?, last_seen = ?,
            summary = CASE WHEN ? != '' THEN ? ELSE summary END WHERE id = ?`,
@@ -214,7 +217,7 @@ function handleRegister(body: RegisterRequest): RegisterResponse {
   const id = generateId();
 
   // Remove any existing registration for this PID (re-registration)
-  const existing = db.query("SELECT id FROM peers WHERE pid = ?").get(body.pid) as { id: string } | null;
+  const existing = body.pid ? (db.query("SELECT id FROM peers WHERE pid = ?").get(body.pid) as { id: string } | null) : null;
   if (existing) {
     deletePeer.run(existing.id);
   }
